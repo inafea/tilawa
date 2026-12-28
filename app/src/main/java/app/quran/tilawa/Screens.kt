@@ -142,9 +142,9 @@ fun SurahListScreen(vm: QuranViewModel, snackbar: SnackbarHostState) {
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                         DropdownMenuItem(
-                            text = { Text("حفظ نص المصحف للقراءة دون إنترنت") },
+                            text = { Text("تنزيل المصحف كاملاً للقراءة دون إنترنت") },
                             leadingIcon = { Icon(Icons.Filled.CloudDownload, null) },
-                            onClick = { menuOpen = false; vm.downloadAllText() },
+                            onClick = { menuOpen = false; vm.downloadMushaf() },
                         )
                         DropdownMenuItem(
                             text = { Text("الانتقال تلقائياً للسورة التالية") },
@@ -209,7 +209,16 @@ fun SurahListScreen(vm: QuranViewModel, snackbar: SnackbarHostState) {
             }
 
             if (vm.downloading) {
-                item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                item {
+                    val percent = Arabic.digits((vm.downloadProgress * 100).toInt())
+                    Text(
+                        (if (vm.downloadingFonts) "جارٍ تنزيل خطوط الصفحات" else "جارٍ تنزيل نص المصحف") + " $percent٪",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(progress = { vm.downloadProgress }, modifier = Modifier.fillMaxWidth())
+                }
             }
 
             if (vm.lastSurah > 0 && vm.query.isBlank()) {

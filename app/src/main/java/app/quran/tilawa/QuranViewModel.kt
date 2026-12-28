@@ -2,6 +2,7 @@ package app.quran.tilawa
 
 import android.app.Application
 import android.content.ComponentName
+import android.net.ConnectivityManager
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -69,6 +70,14 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
     private val surahPages = HashMap<Int, IntArray>()
     var downloading by mutableStateOf(false)
         private set
+    /** نسبة ما نُزّل من المرحلة الجارية (النص ثم خطوط الصفحات) */
+    var downloadProgress by mutableFloatStateOf(0f)
+        private set
+    var downloadingFonts by mutableStateOf(false)
+        private set
+    /** طلب المستخدم التنزيل بنفسه، فتُنزَّل الخطوط ولو على شبكة محدودة */
+    @Volatile
+    private var allowMetered = false
 
     // ---------- حالة التشغيل ----------
     var playingSurah by mutableStateOf<Int?>(null)
@@ -120,6 +129,8 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
             repeatOne = c.repeatMode == Player.REPEAT_MODE_ONE
             updateCurrent(c.currentMediaItem)
         }, ContextCompat.getMainExecutor(app))
+        // أول استخدام: ننزّل المصحف كاملاً، ويُستكمل ما بقي منه عند كل فتح
+        downloadMushaf(auto = true)
     }
 
     // ---------- التصفح ----------
@@ -218,8 +229,9 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
             audio.ayahs.forEachIndexed { i, a ->
                 items += mediaItem(surah, i + 1, a, "سورة ${info.name} • الآية ${Arabic.digits(i + 1)}")
             }
-            val first = Playback.firstAyah(info.hasSeparateBasmala, ayah, c.repeatMode == Player.REPEAT_MODE_ONE)
-            val start = (if (info.hasSeparateBasmala) first else first - 1).coerceIn(0, items.lastIndex)
+            val hasBasmala = audio.basmala != null
+            val first = Playback.firstAyah(hasBasmala, ayah, c.repeatMode == Player.REPEAT_MODE_ONE)
+            val start = (if (hasBasmala) first else first - 1).coerceIn(0, items.lastIndex)
 
             c.setMediaItems(items, start, 0L)
             c.prepare()
@@ -323,17 +335,47 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
         prefs.autoNext = autoNext
     }
 
-    fun downloadAllText() {
+    /**
+     * تنزيل ما لم يُحفظ من المصحف. النص صغير فيُنزَّل على أي شبكة، أما خطوط الصفحات (نحو ١٨٠ م.ب)
+     * فتُنزَّل تلقائياً على الشبكات غير المحدودة فقط، وعلى أي شبكة إن طلبها المستخدم من القائمة.
+     */
+    fun downloadMushaf(auto: Boolean = false) {
+        if (!auto) allowMetered = true
         if (downloading) return
         downloading = true
         viewModelScope.launch {
-            message = runCatching { repo.downloadAllText() }.fold(
-                onSuccess = { "تم حفظ نص المصحف كاملاً، يمكنك القراءة دون إنترنت" },
-                onFailure = { "فشل التحميل، تحقّق من الاتصال بالإنترنت" },
-            )
-            downloading = false
+            try {
+                val textMissing = repo.isTextMissing()
+                if (auto && !textMissing && repo.missingFonts().isEmpty()) return@launch
+                var failed = false
+                if (textMissing) {
+                    downloadProgress = 0f
+                    failed = runCatching { repo.downloadText(::updateProgress) }
+                        .onFailure { if (it is CancellationException) throw it }
+                        .isFailure
+                }
+                var fonts = repo.missingFonts()
+                if (!failed && fonts.isNotEmpty() && fontsAllowed()) {
+                    downloadProgress = 0f
+                    downloadingFonts = true
+                    failed = repo.downloadFonts(fonts, ::fontsAllowed, ::updateProgress).failed > 0
+                    fonts = repo.missingFonts()
+                }
+                MushafDownload.message(auto, textMissing, failed, fonts.size)?.let { message = it }
+            } finally {
+                downloading = false
+                downloadingFonts = false
+                allowMetered = false
+            }
         }
     }
+
+    private fun updateProgress(done: Int, total: Int) {
+        downloadProgress = done.toFloat() / total
+    }
+
+    private fun fontsAllowed(): Boolean =
+        allowMetered || getApplication<Application>().getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered == false
 
     // ---------- داخلي ----------
     /** مؤشر التحميل يظهر فقط لتلاوة مطلوبة، لا لتلاوة أُوقفت أثناء التحميل */

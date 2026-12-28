@@ -8,6 +8,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * مصادر البيانات: api.alquran.cloud (فهرسة السور والصفحات، وروابط التلاوات آية بآية)،
@@ -73,18 +74,11 @@ class QuranRepository(context: Context) {
         for (source in maxOf(1, page - 1)..minOf(Pages.COUNT, page + 1)) {
             var p = 1
             while (true) {
-                val root = JSONObject(httpGet("$qpcBase/verses/by_page/$source?fields=text_qpc_hafs&words=true&word_fields=code_v2,line_v2,v2_page&per_page=50&page=$p"))
+                val root = JSONObject(httpGet("$qpcBase/verses/by_page/$source?$qpcFields&page=$p"))
                 val verses = root.getJSONArray("verses")
                 for (i in 0 until verses.length()) {
                     val v = verses.getJSONObject(i)
-                    val words = v.getJSONArray("words")
-                    if (words.getJSONObject(0).getInt("v2_page") != page) continue
-                    val (surah, n) = v.getString("verse_key").split(':').map { it.toInt() }
-                    ayahs.put(
-                        qpcAyah(surah, n, v.getString("text_qpc_hafs"), v.optInt("juz_number"), page, v.optInt("rub_el_hizb_number"))
-                            .put("words", JSONArray(List(words.length()) { words.getJSONObject(it).getString("code_v2") }))
-                            .put("lines", JSONArray(List(words.length()) { words.getJSONObject(it).getInt("line_v2") })),
-                    )
+                    if (v2Page(v) == page) ayahs.put(qpcAyah(v))
                 }
                 p = root.getJSONObject("pagination").optInt("next_page", 0).takeIf { it > 0 } ?: break
             }
@@ -92,32 +86,45 @@ class QuranRepository(context: Context) {
         return wrap(ayahs).toString()
     }
 
-    private fun qpcAyah(surah: Int, n: Int, text: String, juz: Int, page: Int, hizbQuarter: Int) = JSONObject()
-        .put("surah", JSONObject().put("number", surah))
-        .put("numberInSurah", n)
-        .put("text", text)
-        .put("juz", juz)
-        .put("page", page)
-        .put("hizbQuarter", hizbQuarter)
+    private val qpcFields =
+        "fields=text_qpc_hafs&words=true&word_fields=code_v2,line_v2,v2_page&per_page=${MushafDownload.PER_REQUEST}"
+
+    private fun v2Page(verse: JSONObject) = verse.getJSONArray("words").getJSONObject(0).getInt("v2_page")
+
+    /** آية من استجابة api.quran.com بشكل ملفات الصفحات المحفوظة */
+    private fun qpcAyah(verse: JSONObject): JSONObject {
+        val (surah, n) = verse.getString("verse_key").split(':').map { it.toInt() }
+        val words = verse.getJSONArray("words")
+        return JSONObject()
+            .put("surah", JSONObject().put("number", surah))
+            .put("numberInSurah", n)
+            .put("text", verse.getString("text_qpc_hafs"))
+            .put("juz", verse.optInt("juz_number"))
+            .put("page", v2Page(verse))
+            .put("hizbQuarter", verse.optInt("rub_el_hizb_number"))
+            .put("words", JSONArray(List(words.length()) { words.getJSONObject(it).getString("code_v2") }))
+            .put("lines", JSONArray(List(words.length()) { words.getJSONObject(it).getInt("line_v2") }))
+    }
 
     /** ملف الصفحة مع رموز الكلمات وأرقام الأسطر (اسم جديد حتى لا تُقرأ ملفات النسخ السابقة، وفيها آيات في غير صفحتها) */
     private fun pageFile(page: Int) = "mushaf_v2p_page_$page.json"
 
     /** خط الصفحة من خطوط المصحف المطبوع (QPC V2 من مجمع الملك فهد)؛ لكل صفحة خط خاص بها */
     suspend fun getPageFont(page: Int): File = withContext(Dispatchers.IO) {
-        val file = File(fontsDir, "p$page.ttf")
-        if (!file.exists() || file.length() == 0L) {
-            val tmp = File(fontsDir, "p$page.ttf.tmp")
+        val file = fontFile(page)
+        if (!isSaved(file)) {
             val conn = URL("$fontBase/p$page.ttf").openConnection() as HttpURLConnection
             conn.connectTimeout = 15_000
             conn.readTimeout = 30_000
             try {
                 check(conn.responseCode == 200) { "HTTP ${conn.responseCode}" }
-                conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                val size = conn.contentLengthLong
+                saveAtomically(file, valid = { isFont(it) && (size < 0 || it.length() == size) }) { out ->
+                    conn.inputStream.use { it.copyTo(out) }
+                }
             } finally {
                 conn.disconnect()
             }
-            check(tmp.renameTo(file)) { "Cannot save font" }
         }
         file
     }
@@ -139,7 +146,7 @@ class QuranRepository(context: Context) {
                 AyahAudio(url, o.getLong("start"), o.getLong("end").takeIf { i < arr.length() - 1 })
             }
             return@withContext SurahAudio(
-                basmala = if (hasBasmala) AyahAudio(url, 0, ayahs.first().startMs) else null,
+                basmala = if (hasBasmala) basmalaClip(url, ayahs.first().startMs) else null,
                 ayahs = ayahs,
             )
         }
@@ -166,26 +173,70 @@ class QuranRepository(context: Context) {
         return wrap(ayahs).toString()
     }
 
-    /**
-     * تحميل نص المصحف كاملاً: ملفات السور (للفهرسة) من alquran.cloud،
-     * وملفات الصفحات وخطوطها (للعرض) من api.quran.com.
-     */
-    suspend fun downloadAllText() = withContext(Dispatchers.IO) {
-        val root = JSONObject(httpGet("$base/quran/quran-uthmani"))
-        check(root.optInt("code") == 200) { "Unexpected response" }
-        val surahs = root.getJSONObject("data").getJSONArray("surahs")
-        for (i in 0 until surahs.length()) {
-            val s = surahs.getJSONObject(i)
-            File(dir, "text_${s.getInt("number")}.json").writeText(wrap(s.getJSONArray("ayahs")).toString())
-        }
-        // أرقام الأسطر لا تأتي إلا مع الصفحة، فتُحمّل كل صفحة لم تُحفظ بعد
-        for (page in 1..Pages.COUNT) {
-            cachedOrFetch(pageFile(page)) { fetchQpcPage(page) }
-            getPageFont(page)
-        }
+    private fun fontFile(page: Int) = File(fontsDir, "p$page.ttf")
+
+    private fun isSaved(file: File) = file.length() > 0 // صفر إن لم يوجد الملف
+
+    /** هل بقي من نص المصحف (ملفات السور للفهرسة، وملفات الصفحات للعرض) ما لم يُحفظ؟ */
+    suspend fun isTextMissing(): Boolean = withContext(Dispatchers.IO) {
+        Surahs.all.any { !isTextCached(it.number) } || (1..Pages.COUNT).any { !isSaved(File(dir, pageFile(it))) }
     }
 
-    fun isTextCached(surah: Int) = File(dir, "text_$surah.json").let { it.exists() && it.length() > 0 }
+    /** الصفحات التي لم تُحفظ خطوطها بعد */
+    suspend fun missingFonts(): List<Int> = withContext(Dispatchers.IO) {
+        (1..Pages.COUNT).filter { !isSaved(fontFile(it)) }
+    }
+
+    /**
+     * تنزيل نص المصحف كاملاً (نحو ٥ م.ب). الصفحات تُجمع من طلبات السور لا من طلب لكل صفحة:
+     * ١٩٠ طلباً بدل نحو ١٨٠٠. [onProgress]: (المنجز، الكل). يرمي خطأً إن لم يكتمل.
+     */
+    suspend fun downloadText(onProgress: (Int, Int) -> Unit) = withContext(Dispatchers.IO) {
+        val requests = MushafDownload.chapterRequests()
+        val total = requests.size + 1
+        val done = AtomicInteger()
+        val step = { onProgress(done.incrementAndGet(), total) }
+
+        val index = downloadAll(listOf(Unit), parallel = 1, onDone = step) {
+            val root = JSONObject(httpGet("$base/quran/quran-uthmani"))
+            check(root.optInt("code") == 200) { "Unexpected response" }
+            val surahs = root.getJSONObject("data").getJSONArray("surahs")
+            for (i in 0 until surahs.length()) {
+                val s = surahs.getJSONObject(i)
+                save("text_${s.getInt("number")}.json", wrap(s.getJSONArray("ayahs")).toString())
+            }
+        }
+        check(index.left == 0) { "Incomplete index" }
+
+        val parts = arrayOfNulls<List<JSONObject>>(requests.size)
+        // محاولات أكثر: الصفحات لا تُحفظ إلا إذا اكتملت كل الطلبات
+        val text = downloadAll(requests.indices.toList(), parallel = 4, attempts = 6, onDone = step) { i ->
+            val (surah, p) = requests[i]
+            val verses = JSONObject(httpGet("$qpcBase/verses/by_chapter/$surah?$qpcFields&page=$p")).getJSONArray("verses")
+            parts[i] = List(verses.length()) { qpcAyah(verses.getJSONObject(it)) }
+        }
+        check(text.left == 0) { "Incomplete text" }
+
+        val ayahs = parts.flatMap { it.orEmpty() }
+        val pages = ayahs.groupBy { it.getInt("page") }
+        // لا نحفظ صفحات ناقصة لو تغيّرت الاستجابة
+        check(ayahs.size == Surahs.all.sumOf { it.ayahCount } && pages.size == Pages.COUNT) { "Incomplete text" }
+        for ((page, list) in pages) save(pageFile(page), wrap(JSONArray(list)).toString())
+    }
+
+    /** تنزيل خطوط الصفحات [pages] (نحو ٣٠٠ ك.ب للصفحة) */
+    suspend fun downloadFonts(pages: List<Int>, allowed: () -> Boolean, onProgress: (Int, Int) -> Unit): DownloadResult =
+        withContext(Dispatchers.IO) {
+            val done = AtomicInteger()
+            downloadAll(pages, parallel = 4, allowed = allowed, onDone = { onProgress(done.incrementAndGet(), pages.size) }) {
+                getPageFont(it)
+            }
+        }
+
+    private fun save(name: String, body: String) =
+        saveAtomically(File(dir, name)) { it.write(body.toByteArray(Charsets.UTF_8)) }
+
+    fun isTextCached(surah: Int) = isSaved(File(dir, "text_$surah.json"))
 
     private fun cachedOrFetch(name: String, url: String): JSONObject = cachedOrFetch(name) { httpGet(url) }
 
@@ -200,7 +251,7 @@ class QuranRepository(context: Context) {
         check(json.optInt("code") == 200) { "Unexpected response" }
         val ayahs: JSONArray = json.getJSONObject("data").getJSONArray("ayahs")
         check(ayahs.length() > 0) { "Empty response" }
-        file.writeText(body)
+        save(name, body)
         return json
     }
 

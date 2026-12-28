@@ -81,6 +81,13 @@ data class Reciter(
 /** صوت آية: ملفها، أو مقطع من ملف السورة (بالملّي ثانية؛ النهاية null = حتى آخر الملف) */
 class AyahAudio(val url: String, val startMs: Long = 0, val endMs: Long? = null)
 
+/**
+ * البسملة في ملف السورة: ما قبل الآية الأولى. وفي بعض التسجيلات تبدأ الآية الأولى من أول الملف
+ * (البسملة ضمنها أو غير مسجلة) فلا مقطع لها.
+ */
+fun basmalaClip(url: String, firstAyahStartMs: Long): AyahAudio? =
+    if (firstAyahStartMs > 0) AyahAudio(url, 0, firstAyahStartMs) else null
+
 /** صوت سورة: البسملة (إن كانت لها بسملة منفصلة) ثم الآيات بالترتيب */
 class SurahAudio(val basmala: AyahAudio?, val ayahs: List<AyahAudio>)
 
@@ -92,6 +99,12 @@ object Reciters {
         Reciter("Abdurrahmaan As-Sudais","عبدالرحمن السديس","ar.abdurrahmaansudais"),
         Reciter("abdulbasit", "عبد الباسط عبد الصمد", "ar.abdulbasitmurattal"),
         Reciter("husary", "محمود خليل الحصري", "ar.husary"),
+        Reciter(
+            "banna", "محمود علي البنا", "mp3quran.mahmoud-banna",
+            mp3quranRead = 121, mp3quranFolder = "https://cdn.mp3quran.net/audio/mahmoud-banna/r1/",
+        ),
+        Reciter("shuraym", "سعود الشريم", "ar.saoodshuraym"),
+        Reciter("muaiqly", "ماهر المعيقلي", "ar.mahermuaiqly"),
         Reciter(
             "raad_kurdi", "رعد محمد الكردي", "mp3quran.raad-kurdi",
             mp3quranRead = 221, mp3quranFolder = "https://cdn.mp3quran.net/audio/raad-kurdi/r1/",

@@ -64,6 +64,31 @@ class SurahsTest {
 
 class RecitersTest {
     @Test
+    fun requestedRecitersAreAvailable() {
+        val names = Reciters.all.map { it.name }
+        for (n in listOf("محمود خليل الحصري", "محمود علي البنا", "عبدالرحمن السديس", "سعود الشريم", "ماهر المعيقلي")) {
+            assertEquals(n, 1, names.count { it == n })
+        }
+    }
+
+    @Test
+    fun recitersOutsideAlquranCloudHaveTimingsAndFolder() {
+        for (r in Reciters.all.filter { !it.edition.startsWith("ar.") }) {
+            assertTrue(r.name, r.mp3quranRead != null && r.mp3quranFolder!!.endsWith("/"))
+        }
+    }
+
+    @Test
+    fun basmalaIsTheClipBeforeTheFirstAyah() {
+        assertEquals(5185L, basmalaClip("u", firstAyahStartMs = 5185)!!.endMs)
+    }
+
+    @Test
+    fun noBasmalaClipWhenTheFirstAyahStartsAtZero() {
+        assertEquals(null, basmalaClip("u", firstAyahStartMs = 0))
+    }
+
+    @Test
     fun byIdFallsBackToFirst() {
         assertEquals("abdulbasit", Reciters.byId("abdulbasit").id)
         assertEquals(Reciters.all.first(), Reciters.byId(null))
