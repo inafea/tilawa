@@ -22,6 +22,8 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -86,14 +88,18 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     private var controller: MediaController? = null
+    /** طلب التشغيل الجاري جلب روابطه (السورة والآية)، ومهمته لإلغائه */
+    private var pendingPlay: Pair<Int, Int>? = null
+    private var playJob: Job? = null
     private val controllerFuture: ListenableFuture<MediaController>
 
     private val listener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = updateCurrent(mediaItem)
         override fun onIsPlayingChanged(playing: Boolean) { isPlaying = playing }
         override fun onRepeatModeChanged(repeatMode: Int) { repeatOne = repeatMode == Player.REPEAT_MODE_ONE }
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = updateBuffering()
         override fun onPlaybackStateChanged(state: Int) {
-            isBuffering = state == Player.STATE_BUFFERING
+            updateBuffering()
             if (state == Player.STATE_ENDED) onSurahFinished()
         }
         override fun onPlayerError(error: PlaybackException) {
@@ -136,7 +142,7 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     fun requestReview(surah: Int) {
-        if (isPlaying) togglePlay()
+        pausePlayback()
         openSurah(surah)
         reviewRequest = surah
     }
@@ -151,8 +157,9 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** تستدعيها الواجهة بعد استهلاك طلب الانتقال حتى لا يتكرر عند إعادة فتح المصحف */
-    fun jumpHandled() {
-        jump = null
+    fun jumpHandled(handled: PageJump) {
+        // قد يصل طلب أحدث أثناء الانتقال فلا نمسحه
+        if (jump === handled) jump = null
     }
 
     /** تستدعيها الواجهة عند استقرار الصفحة المعروضة */
@@ -187,43 +194,58 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- التشغيل ----------
     fun playFrom(surah: Int, ayah: Int) {
-        viewModelScope.launch {
+        playJob?.cancel()
+        pendingPlay = surah to ayah
+        playJob = viewModelScope.launch {
             val c = controller
             if (c == null) {
+                pendingPlay = null
                 message = "جارٍ تهيئة المشغّل، حاول مرة أخرى"
                 return@launch
             }
             isBuffering = true
             val audio = runCatching { repo.getAudio(surah, reciter) }.getOrElse {
+                if (it is CancellationException) throw it // أُلغي الطلب: لا خطأ يُعرض
+                pendingPlay = null
                 isBuffering = false
                 message = "تعذّر جلب التلاوة، تحقّق من الاتصال بالإنترنت"
                 return@launch
             }
+            pendingPlay = null
             val info = Surahs.get(surah)
             val items = mutableListOf<MediaItem>()
             audio.basmala?.let { items += mediaItem(surah, 0, it, "سورة ${info.name} • البسملة") }
             audio.ayahs.forEachIndexed { i, a ->
                 items += mediaItem(surah, i + 1, a, "سورة ${info.name} • الآية ${Arabic.digits(i + 1)}")
             }
-            val start = when {
-                info.hasSeparateBasmala && ayah <= 1 -> 0
-                info.hasSeparateBasmala -> ayah
-                else -> ayah - 1
-            }.coerceIn(0, items.lastIndex)
+            val first = Playback.firstAyah(info.hasSeparateBasmala, ayah, c.repeatMode == Player.REPEAT_MODE_ONE)
+            val start = (if (info.hasSeparateBasmala) first else first - 1).coerceIn(0, items.lastIndex)
 
             c.setMediaItems(items, start, 0L)
             c.prepare()
             c.play()
             playingSurah = surah
-            playingAyah = if (info.hasSeparateBasmala && ayah <= 1) 0 else ayah
+            playingAyah = first
         }
+    }
+
+    /** التلاوة جارية أو قيد التحميل */
+    private fun playbackRequested(): Boolean =
+        pendingPlay != null || controller?.let { Playback.isRequested(it.isPlaying, it.playWhenReady, it.playbackState) } == true
+
+    /** إيقاف مؤقت، ويلغي أيضاً تلاوة لم يكتمل تحميلها */
+    fun pausePlayback() {
+        playJob?.cancel()
+        pendingPlay = null
+        isBuffering = false
+        controller?.pause()
     }
 
     fun togglePlay() {
         val c = controller ?: return
         // الإيقاف المؤقت فوري دائماً، ولا يُعيد الآية ولا يبدأ سورة أخرى
-        if (c.isPlaying) {
-            c.pause()
+        if (playbackRequested()) {
+            pausePlayback()
             return
         }
         val viewing = openSurah
@@ -254,12 +276,19 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun previous() {
-        controller?.let { if (it.hasPreviousMediaItem()) it.seekToPreviousMediaItem() else it.seekTo(0L) }
+        controller?.let {
+            // مع تكرار الآية لا نرجع إلى البسملة، وإلا تكررت بلا نهاية
+            val toBasmala = playingAyah == 1 && it.repeatMode == Player.REPEAT_MODE_ONE
+            if (it.hasPreviousMediaItem() && !toBasmala) it.seekToPreviousMediaItem() else it.seekTo(0L)
+        }
     }
 
     fun toggleRepeat() {
         controller?.let {
-            it.repeatMode = if (it.repeatMode == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
+            val repeat = it.repeatMode != Player.REPEAT_MODE_ONE
+            it.repeatMode = if (repeat) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            // التكرار للآية لا للبسملة
+            if (repeat && playingAyah == 0 && it.hasNextMediaItem()) it.seekToNextMediaItem()
         }
     }
 
@@ -267,13 +296,14 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
         if (r.id == reciter.id) return
         reciter = r
         prefs.reciterId = r.id
-        val s = playingSurah
-        if (isPlaying && s != null) {
-            playFrom(s, playingAyah.coerceAtLeast(1)) // نكمل من نفس الآية بصوت القارئ الجديد
+        val target = pendingPlay ?: playingSurah?.let { it to playingAyah.coerceAtLeast(1) }
+        if (playbackRequested() && target != null) {
+            playFrom(target.first, target.second) // نكمل من نفس الآية بصوت القارئ الجديد
         } else {
-            controller?.clearMediaItems()
+            // قبل التفريغ: المتحكم يُبلغ عن "انتهاء" فور تفريغ القائمة، فلا يُحسب انتهاءً للسورة
             playingSurah = null
             playingAyah = -1
+            controller?.clearMediaItems()
         }
     }
 
@@ -306,6 +336,12 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------- داخلي ----------
+    /** مؤشر التحميل يظهر فقط لتلاوة مطلوبة، لا لتلاوة أُوقفت أثناء التحميل */
+    private fun updateBuffering() {
+        isBuffering = pendingPlay != null ||
+            controller?.let { it.playWhenReady && it.playbackState == Player.STATE_BUFFERING } == true
+    }
+
     private fun mediaItem(surah: Int, ayah: Int, audio: AyahAudio, title: String): MediaItem =
         MediaItem.Builder()
             .setMediaId("$surah:$ayah")
@@ -352,9 +388,7 @@ class QuranViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun onSurahFinished() {
-        val s = playingSurah ?: return
-        if (!autoNext || s >= 114) return
-        playFrom(s + 1, 1)
+        Playback.nextSurah(autoNext, playingSurah, controller?.mediaItemCount ?: 0)?.let { playFrom(it, 1) }
     }
 
     override fun onCleared() {
