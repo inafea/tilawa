@@ -54,4 +54,68 @@ class RecitationTest {
         assertTrue(p.complete)
         assertEquals(8, p.consumed)
     }
+
+    /** هل تُحسب كل كلمات [ayah] صحيحة إذا سُمع [heard]؟ */
+    private fun allCorrect(ayah: String, heard: String) =
+        Recitation.progress(Recitation.words(ayah).map { it.second }, Recitation.heardWords(heard)).matched.all { it >= 0 }
+
+    @Test
+    fun changedLetterIsAMistake() {
+        assertFalse(allCorrect("يَعۡلَمُونَ", "تعلمون"))
+        assertFalse(allCorrect("ٱلۡمُؤۡمِنُونَ", "المؤمنين"))
+    }
+
+    @Test
+    fun addedOrDroppedAlifIsAMistake() {
+        assertFalse(allCorrect("لَا", "إلا"))
+        assertFalse(allCorrect("إِلَّا", "لا"))
+        assertFalse(allCorrect("إِنَّ", "أنا"))
+    }
+
+    @Test
+    fun wrongWordStillCompletesTheAyahAndIsReported() {
+        val heard = Recitation.heardWords("الذين يؤمنون بالغيب ويقيمون الصلاة ومما رزقناهم تنفقون")
+        val p = Recitation.progress(expected, heard)
+        assertTrue(p.complete)
+        assertEquals(listOf(7), p.matched.indices.filter { p.matched[it] < 0 })
+    }
+
+    @Test
+    fun correctedWordIsAccepted() {
+        assertTrue(allCorrect("وَمَا يَعۡلَمُونَ", "وما تعلمون يعلمون"))
+    }
+
+    @Test
+    fun spellingDifferencesAreNotMistakes() {
+        assertTrue(allCorrect("ٱلصَّلَوٰةَ", "الصلاة"))
+        assertTrue(allCorrect("ٱلۡكِتَٰبُ", "الكتاب"))
+        assertTrue(allCorrect("ٱلرَّحۡمَٰنِ", "الرحمن"))
+        assertTrue(allCorrect("ءَامَنُواْ", "آمنوا"))
+        assertTrue(allCorrect("مُوسَىٰ", "موسى"))
+        assertTrue(allCorrect("ذَٰلِكَ", "ذلك"))
+        assertTrue(allCorrect("ٱلسَّمَآءِ", "السماء"))
+    }
+
+    @Test
+    fun uthmaniOnlySpellingsAreNotMistakes() {
+        assertTrue(allCorrect("ٱلَّيۡلِ", "الليل"))
+        assertTrue(allCorrect("ٱلَّٰتِي", "اللاتي"))
+        assertTrue(allCorrect("يَتۡلُواْ", "يتلو")) // حرف لا يُنطق
+        assertTrue(allCorrect("لِشَاْيۡءٍ", "لشيء"))
+        assertTrue(allCorrect("جَآءُو", "جاءوا"))
+        assertTrue(allCorrect("دَاوُۥدَ", "داوود"))
+        assertTrue(allCorrect("إِبۡرَٰهِـۧمَ", "إبراهيم"))
+        assertTrue(allCorrect("يُحۡيِۦ", "يحيي"))
+        assertTrue(allCorrect("رَءَا", "رأى"))
+        assertTrue(allCorrect("تِلۡقَآيِٕ", "تلقاء"))
+        assertTrue(allCorrect("شَيۡـٔٗا", "شيئا"))
+    }
+
+    @Test
+    fun similarLookingWordsAreStillMistakes() {
+        assertFalse(allCorrect("لَهُۥ", "لله"))
+        assertFalse(allCorrect("إِلَٰهَ", "الله"))
+        assertFalse(allCorrect("إِلَىٰ", "إلا"))
+        assertFalse(allCorrect("أَنَا۠", "أني"))
+    }
 }

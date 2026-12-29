@@ -91,11 +91,9 @@ class ReviewSession(
         private set
     val finished get() = current >= ayahCount
 
-    // المسموع على دفعات: كل جلسة تعرّف تنتهي عند السكوت فنبدأ غيرها.
-    // pending: كلمات جلسات سابقة لم تُنسب لآية بعد، sessionSkip: ما نُسب من كلمات الجلسة الحالية
-    private var pending = emptyList<String>()
-    private var partial = emptyList<String>()
-    private var sessionSkip = 0
+    private val heard = HeardBuffer()
+    /** أخطاء الخدمة المتتالية؛ بعدها نعرض الخطأ بدل المحاولة بلا نهاية */
+    private val retries = RetryLimit(5)
 
     private val recognizer = SpeechRecognizer.createSpeechRecognizer(context).also { it.setRecognitionListener(this) }
     private val handler = Handler(Looper.getMainLooper())
@@ -115,6 +113,7 @@ class ReviewSession(
 
     fun start() {
         error = null
+        retries.reset()
         active = true
         listen()
     }
@@ -138,18 +137,9 @@ class ReviewSession(
     /** كشف الآية الحالية لمن توقف عندها؛ تُحسب ما قُرئ منها حتى الآن ويُهمل باقي المسموع */
     fun reveal() {
         val words = if (finished) return else expectedAt(current) ?: return
-        complete(Recitation.progress(words.map { it.second }, heard()).matched, helped = true)
-        pending = emptyList()
-        sessionSkip = partial.size
+        complete(Recitation.progress(words.map { it.second }, heard.words()).matched, helped = true)
+        heard.discard()
         if (finished) stop()
-    }
-
-    private fun heard() = pending + partial.drop(sessionSkip)
-
-    private fun consume(n: Int) {
-        val fromPending = minOf(n, pending.size)
-        pending = pending.drop(fromPending)
-        sessionSkip += n - fromPending
     }
 
     private fun complete(matched: IntArray, helped: Boolean) {
@@ -165,10 +155,10 @@ class ReviewSession(
     private fun update() {
         while (!finished) {
             val words = expectedAt(current) ?: break
-            val p = Recitation.progress(words.map { it.second }, heard())
+            val p = Recitation.progress(words.map { it.second }, heard.words())
             if (!p.complete) break
             complete(p.matched, helped = false)
-            consume(p.consumed)
+            heard.consume(p.consumed)
         }
         if (finished) stop()
     }
@@ -181,17 +171,16 @@ class ReviewSession(
         val text = partialResults.text()
         if (text.isBlank()) return
         heardText = text
-        partial = Recitation.heardWords(text)
+        retries.reset()
+        heard.onPartial(Recitation.heardWords(text))
         update()
     }
 
     override fun onResults(results: Bundle) {
         val text = results.text()
         if (text.isNotBlank()) heardText = text
-        val final = Recitation.heardWords(text)
-        pending = pending + final.drop(sessionSkip)
-        partial = emptyList()
-        sessionSkip = 0
+        retries.reset()
+        heard.onFinal(Recitation.heardWords(text))
         update()
         listen()
     }
@@ -199,11 +188,20 @@ class ReviewSession(
     override fun onError(code: Int) {
         listening = false
         if (!active) return
+        heard.onSessionFailed()
         when (code) {
             // سكوت أو كلام غير مفهوم: نواصل الاستماع
-            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> listen()
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                retries.reset()
+                listen()
+            }
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT ->
-                handler.postDelayed({ recognizer.cancel(); listen() }, 400)
+                if (retries.tryAgain()) {
+                    handler.postDelayed({ recognizer.cancel(); listen() }, 400)
+                } else {
+                    active = false
+                    error = "خدمة التعرف على الكلام مشغولة أو لا تستجيب"
+                }
             else -> {
                 active = false
                 error = when (code) {

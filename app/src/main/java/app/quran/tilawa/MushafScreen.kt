@@ -140,7 +140,7 @@ fun MushafScreen(vm: QuranViewModel, snackbar: SnackbarHostState) {
             scope.launch { snackbar.showSnackbar("لا تتوفر خدمة التعرف على الكلام على هذا الجهاز") }
             return
         }
-        if (vm.isPlaying) vm.togglePlay()
+        vm.pausePlayback()
         val textOf = { ayah: Int ->
             vm.pages.values.firstNotNullOfOrNull { page -> page.firstOrNull { it.surah == surah && it.numberInSurah == ayah }?.text }
         }
@@ -185,8 +185,10 @@ fun MushafScreen(vm: QuranViewModel, snackbar: SnackbarHostState) {
     // الانتقال إلى صفحة الآية الجاري تلاوتها أو المطلوب فتحها
     LaunchedEffect(vm.jump) {
         val j = vm.jump ?: return@LaunchedEffect
-        vm.jumpHandled()
-        if (j.animate) pager.animateScrollToPage(j.page - 1) else pager.scrollToPage(j.page - 1)
+        consumeJump(
+            scroll = { if (j.animate) pager.animateScrollToPage(j.page - 1) else pager.scrollToPage(j.page - 1) },
+            handled = { vm.jumpHandled(j) },
+        )
     }
 
     // وضع ملء الشاشة: الأشرطة مخفية، والضغط على الصفحة يظهرها ويخفيها
