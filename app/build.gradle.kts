@@ -12,8 +12,8 @@ android {
         applicationId = "app.quran.tilawa"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 4.2
+        versionName = "2.0"
     }
 
     // توقيع نسخة الإصدار: يُقرأ من متغيرات البيئة (مناسب لـ CI)، وإن لم توجد تُبنى النسخة غير موقّعة
